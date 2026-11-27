@@ -111,7 +111,7 @@
 </style>
 </head>
 <body>
-  <h1>🎤 ボーカル・レコーダー &amp; チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.7</span></h1>
+  <h1>🎤 ボーカル・レコーダー &amp; チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.8（口笛・高音安定版）</span></h1>
   <div class="wrap">
     <button class="start-btn" id="startBtn">🎤 マイクをつないで開始</button>
     <div id="err"></div>
@@ -255,53 +255,181 @@
 <script>
 "use strict";
 
-// ================= YIN pitch detection =================
-function detectPitch(buf, sampleRate) {
-  const W = 1024;
-  const tauMin = Math.max(2, Math.floor(sampleRate / 1100));
-  const tauMax = Math.min(buf.length - W - 1, Math.floor(sampleRate / 65));
+// ================= Hybrid YIN + 4096-FFT pitch detection (C2〜C8 / 口笛対応) =================
+const FFT_N = 4096;
+const _hannWin = new Float32Array(FFT_N);
+const _bitRev = new Uint16Array(FFT_N);
+const _cosTbl = new Float32Array(FFT_N / 2);
+const _sinTbl = new Float32Array(FFT_N / 2);
+const _fftRe = new Float32Array(FFT_N);
+const _fftIm = new Float32Array(FFT_N);
+const _magSq = new Float32Array(FFT_N / 2);
+(function initPitchFFT() {
+  const bits = Math.round(Math.log2(FFT_N));
+  for (let i = 0; i < FFT_N; i++) {
+    _hannWin[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_N - 1)));
+    let x = i, r = 0;
+    for (let b = 0; b < bits; b++) { r = (r << 1) | (x & 1); x >>= 1; }
+    _bitRev[i] = r;
+  }
+  for (let k = 0; k < FFT_N / 2; k++) {
+    const ang = (-2 * Math.PI * k) / FFT_N;
+    _cosTbl[k] = Math.cos(ang);
+    _sinTbl[k] = Math.sin(ang);
+  }
+})();
+
+function _computeSpectrum(buf) {
+  const len = Math.min(buf.length, FFT_N);
+  for (let i = 0; i < FFT_N; i++) {
+    _fftRe[_bitRev[i]] = i < len ? buf[i] * _hannWin[i] : 0;
+    _fftIm[_bitRev[i]] = 0;
+  }
+  for (let size = 2; size <= FFT_N; size <<= 1) {
+    const half = size >> 1, step = FFT_N / size;
+    for (let i = 0; i < FFT_N; i += size) {
+      for (let j = 0, k = 0; j < half; j++, k += step) {
+        const wr = _cosTbl[k], wi = _sinTbl[k];
+        const tr = wr * _fftRe[i + j + half] - wi * _fftIm[i + j + half];
+        const ti = wr * _fftIm[i + j + half] + wi * _fftRe[i + j + half];
+        _fftRe[i + j + half] = _fftRe[i + j] - tr;
+        _fftIm[i + j + half] = _fftIm[i + j] - ti;
+        _fftRe[i + j] += tr;
+        _fftIm[i + j] += ti;
+      }
+    }
+  }
+  for (let k = 0; k < FFT_N / 2; k++) {
+    _magSq[k] = _fftRe[k] * _fftRe[k] + _fftIm[k] * _fftIm[k];
+  }
+}
+
+function _peakAround(kCenter) {
+  const k = Math.round(kCenter);
+  if (k < 2 || k >= FFT_N / 2 - 2) return 0;
+  return Math.max(_magSq[k - 1], _magSq[k], _magSq[k + 1]);
+}
+
+// 口笛・超高音（500〜4200Hz）の狭帯域ピーク検出（息の風ノイズに強い）
+function _detectWhistleFFT(sampleRate) {
+  const binHz = sampleRate / FFT_N;
+  const kMin = Math.max(6, Math.ceil(500 / binHz));
+  const kMax = Math.min(FFT_N / 2 - 6, Math.floor(4200 / binHz));
+  let bestK = -1, bestP = 0;
+  for (let k = kMin; k <= kMax; k++) {
+    const p = _magSq[k];
+    if (p > bestP && p >= _magSq[k - 1] && p >= _magSq[k + 1]) {
+      bestP = p; bestK = k;
+    }
+  }
+  if (bestK < 0 || bestP <= 0) return null;
+  let sumL = 0, cntL = 0, sumR = 0, cntR = 0;
+  for (let i = Math.max(kMin, bestK - 24); i <= bestK - 4; i++) { sumL += _magSq[i]; cntL++; }
+  for (let i = bestK + 4; i <= Math.min(kMax, bestK + 28); i++) { sumR += _magSq[i]; cntR++; }
+  const floorL = cntL > 0 ? sumL / cntL : Infinity;
+  const floorR = cntR > 0 ? sumR / cntR : Infinity;
+  const floor = Math.min(floorR * 1.3, (floorL + floorR) * 0.5);
+  const sig = (_magSq[bestK - 1] + _magSq[bestK] + _magSq[bestK + 1]) / 3;
+  const snr = sig / Math.max(floor, 1e-24);
+  if (snr < 20) return null;
+
+  const y0 = Math.log(Math.max(_magSq[bestK - 1], 1e-30));
+  const y1 = Math.log(Math.max(_magSq[bestK], 1e-30));
+  const y2 = Math.log(Math.max(_magSq[bestK + 1], 1e-30));
+  const denom = 2 * (2 * y1 - y0 - y2);
+  let delta = denom > 1e-12 ? (y2 - y0) / denom : 0;
+  delta = Math.max(-0.6, Math.min(0.6, delta));
+  const f0 = (bestK + delta) * binHz;
+  if (f0 < 500 || f0 > 4200) return null;
+  const clarity = Math.max(0.68, Math.min(0.99, 1 - 10 / snr));
+  return { f0, clarity, bestP, isWhistle: true };
+}
+
+// 歌声用YIN（55〜1400Hz、tau=1から正確に累積正規化）
+function _runYinVoice(buf, sampleRate) {
+  const W = 1200, stepJ = 2;
+  const fMin = 55, fMax = 1400;
+  const tauMin = Math.max(2, Math.floor(sampleRate / fMax));
+  const tauMax = Math.min(buf.length - W - 1, Math.floor(sampleRate / fMin));
   if (tauMax <= tauMin) return null;
-  let energy = 0;
-  for (let i = 0; i < buf.length; i++) energy += buf[i] * buf[i];
-  if (Math.sqrt(energy / buf.length) < 0.006) return null;   // 正規化後のバッファを想定
   const d = new Float32Array(tauMax + 1);
-  for (let tau = tauMin; tau <= tauMax; tau++) {
+  for (let tau = 1; tau <= tauMax; tau++) {
     let sum = 0;
-    for (let j = 0; j < W; j++) { const diff = buf[j] - buf[j + tau]; sum += diff * diff; }
+    for (let j = 0; j < W; j += stepJ) { const diff = buf[j] - buf[j + tau]; sum += diff * diff; }
     d[tau] = sum;
   }
   const dPrime = new Float32Array(tauMax + 1);
   let cum = 0; dPrime[0] = 1;
-  for (let tau = 1; tau <= tauMax; tau++) { cum += d[tau]; dPrime[tau] = cum > 0 ? d[tau] * tau / cum : 1; }
-  const TH = 0.14;
+  for (let tau = 1; tau <= tauMax; tau++) { cum += d[tau]; dPrime[tau] = cum > 0 ? (d[tau] * tau) / cum : 1; }
+  let globalMin = Infinity;
+  for (let tau = tauMin; tau <= tauMax; tau++) if (dPrime[tau] < globalMin) globalMin = dPrime[tau];
+  if (globalMin > 0.42) return null;
+  const adaptiveTh = Math.min(0.38, Math.max(0.04, globalMin + 0.05));
   let tauEst = -1;
   for (let tau = tauMin; tau <= tauMax; tau++) {
-    if (dPrime[tau] < TH) {
+    if (dPrime[tau] <= adaptiveTh) {
       while (tau + 1 <= tauMax && dPrime[tau + 1] < dPrime[tau]) tau++;
       tauEst = tau; break;
     }
   }
-  if (tauEst < 0) {
-    let best = Infinity;
-    for (let tau = tauMin; tau <= tauMax; tau++) if (dPrime[tau] < best) { best = dPrime[tau]; tauEst = tau; }
-    if (best > 0.45) return null;
-  }
-  let betterTau = tauEst;
-  if (tauEst > tauMin && tauEst < tauMax) {
-    const s0 = dPrime[tauEst - 1], s1 = dPrime[tauEst], s2 = dPrime[tauEst + 1];
+  if (tauEst < 0) return null;
+  let tc = tauEst;
+  if (tc > tauMin && d[tc - 1] < d[tc] && d[tc - 1] <= d[tc + 1]) tc--;
+  else if (tc + 1 < tauMax && d[tc + 1] < d[tc] && d[tc + 1] < d[tc - 1]) tc++;
+  let betterTau = tc;
+  if (tc >= 2 && tc < tauMax) {
+    const s0 = d[tc - 1], s1 = d[tc], s2 = d[tc + 1];
     const denom = 2 * (2 * s1 - s2 - s0);
-    if (Math.abs(denom) > 1e-12) betterTau = tauEst + (s2 - s0) / denom;
+    if (Math.abs(denom) > 1e-12) {
+      const delta = (s2 - s0) / denom;
+      if (Math.abs(delta) < 1) betterTau = tc + delta;
+    }
   }
   const f0 = sampleRate / betterTau;
-  if (f0 < 65 || f0 > 1250) return null;
-  const clarity = 1 - dPrime[tauEst];
-  if (clarity < 0.5) return null;
+  if (f0 < fMin || f0 > fMax) return null;
+  const clarity = Math.max(0, Math.min(1, 1 - dPrime[tauEst]));
+  if (clarity < 0.50) return null;
   return { f0, clarity };
 }
 
+function detectPitch(buf, sampleRate) {
+  let energy = 0;
+  for (let i = 0; i < buf.length; i++) energy += buf[i] * buf[i];
+  if (Math.sqrt(energy / buf.length) < 0.004) return null;   // 正規化後のバッファを想定
+
+  _computeSpectrum(buf);
+  const binHz = sampleRate / FFT_N;
+  const vDet = _runYinVoice(buf, sampleRate);
+  const wDet = _detectWhistleFFT(sampleRate);
+
+  if (vDet && wDet) {
+    if (Math.abs(wDet.f0 - vDet.f0) / vDet.f0 < 0.04) {
+      return wDet.f0 >= 900 ? { f0: wDet.f0, clarity: wDet.clarity } : vDet;
+    }
+    const ratio = wDet.f0 / vDet.f0;
+    const m = Math.round(ratio);
+    if (m >= 2 && Math.abs(ratio - m) < 0.06 && vDet.clarity >= 0.72) {
+      const p1 = _peakAround(vDet.f0 / binHz);
+      const p2 = m > 2 ? _peakAround((2 * vDet.f0) / binHz) : 0;
+      if (Math.max(p1, p2) > wDet.bestP * 0.002) return vDet;
+    }
+    if (vDet.clarity >= 0.80 && wDet.f0 < 1200) return vDet;
+    return { f0: wDet.f0, clarity: wDet.clarity };
+  }
+  if (wDet) return { f0: wDet.f0, clarity: wDet.clarity };
+  return vDet;
+}
+
 const NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+const JP_OCT_PREFIX = ["lowlow","low","mid1","mid2","hi","hihi","hihihi","hihihihi"];
 function midiOf(f) { return 69 + 12 * Math.log2(f / 440); }
 function noteName(m) { return NOTE_NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1); }
+function jpNoteName(m) {
+  const rm = Math.round(m);
+  const idx = Math.floor((rm - 21) / 12);
+  const pre = (idx >= 0 && idx < JP_OCT_PREFIX.length) ? JP_OCT_PREFIX[idx] : "";
+  return pre ? (pre + NOTE_NAMES[((rm % 12) + 12) % 12]) : noteName(rm);
+}
 function nearestNote(f) {
   const midi = midiOf(f), m = Math.round(midi);
   return { midi: m, name: noteName(m), cents: Math.round((midi - m) * 100) };
@@ -321,9 +449,10 @@ const PRESETS = [
   { label: "E5", midi: 76 }, { label: "F5", midi: 77 }, { label: "F♯5", midi: 78 },
   { label: "G5", midi: 79 }, { label: "G♯5", midi: 80 }, { label: "A5", midi: 81 },
   { label: "B5", midi: 83 }, { label: "C6", midi: 84 },
+  { label: "A6", midi: 93 }, { label: "C7", midi: 96 },
 ];
 let targetMidi = null, targetLabel = null;
-const TMIN = 45, TMAX = 90;   // A2 〜 F#6
+const TMIN = 36, TMAX = 108;  // C2 〜 C8（低音〜口笛まで）
 
 function setTarget(m) {
   if (m === null) { targetMidi = null; targetLabel = null; }
@@ -512,20 +641,20 @@ async function requestWakeLock() {
 function releaseWakeLock() { try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null; }
 
 // ===== 小さい音を無視する（家族の声・雑音対策） =====
-let noiseFloor = 0.0025;
+let noiseFloor = 0.0020;
 function rmsOf(buf) {
   let e = 0;
   for (let i = 0; i < buf.length; i++) e += buf[i] * buf[i];
   return Math.sqrt(e / buf.length);
 }
 function gateOn() { return !($("noiseGate") && $("noiseGate").checked === false); }
-function updateNoiseFloor(rms) {
+function updateNoiseFloor(rms, hasPitch) {
   if (!isFinite(rms) || rms <= 0) return;
-  if (rms < noiseFloor * 1.6) noiseFloor = noiseFloor * 0.96 + rms * 0.04;
-  else noiseFloor = noiseFloor * 0.9995 + Math.min(rms, noiseFloor * 1.2) * 0.0005;
-  noiseFloor = Math.max(0.0008, Math.min(noiseFloor, 0.05));
+  if (rms < noiseFloor * 1.5) noiseFloor = noiseFloor * 0.96 + rms * 0.04;
+  else if (!hasPitch) noiseFloor = noiseFloor * 0.9995 + Math.min(rms, noiseFloor * 1.15) * 0.0005;
+  noiseFloor = Math.max(0.0006, Math.min(noiseFloor, 0.03));
 }
-function gateLevel() { return Math.max(0.006, noiseFloor * 2.5); }
+function gateLevel() { return Math.max(0.0032, noiseFloor * 2.2); }
 
 // 音程ログはタイマーで取る（rAFは画面OFF/裏で止まり、ログに穴が空くため）
 function startPitchLogger() {
@@ -628,10 +757,13 @@ function buildSummary(log) {
   const spanSec = log.length > 1 ? (log[log.length - 1][0] - log[0][0]) : 0;
   if (!voicedFrames.length) return { center: "–", max: "–", min: "–", voiced: 0, inTunePct: 0, span: +spanSec.toFixed(1) };
   const midis = voicedFrames.map(e => e[1]);
-  const sortedAll = [...midis].sort((a, b) => a - b);
-  const med = sortedAll[Math.floor(0.5 * (sortedAll.length - 1))];
-  // オクターブの誤検出を中央値に寄せる（C#2 のような外れ値を消す）
-  const corr = midis.map(m => m - 12 * Math.round((m - med) / 12));
+  // 1フレームだけ前後から大きく飛んだ単発ノイズのみ前後の音に寄せる（本来の広い音域や口笛はそのまま残す）
+  const corr = midis.map((m, idx) => {
+    if (midis.length < 3) return m;
+    const prev = midis[Math.max(0, idx - 1)], next = midis[Math.min(midis.length - 1, idx + 1)];
+    if (Math.abs(m - prev) > 9 && Math.abs(m - next) > 9 && Math.abs(prev - next) < 4) return (prev + next) * 0.5;
+    return m;
+  });
   const sorted = corr.map(m => Math.round(m)).sort((a, b) => a - b);
   const q = p => sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor(p * (sorted.length - 1))))];
   const inTune = voicedFrames.filter(e => Math.abs(e[2]) <= 15).length;
@@ -1630,7 +1762,7 @@ function drawGraph(nowSec) {
     lo -= 1.4; hi += 1.4;
     if (targetMidi !== null) { lo = Math.min(lo, targetMidi - 1.2); hi = Math.max(hi, targetMidi + 1.2); }
     if (hi - lo < 6) { const c = (hi + lo) / 2; lo = c - 3; hi = c + 3; }
-    lo = Math.max(45, lo); hi = Math.min(98, hi);
+    lo = Math.max(36, lo); hi = Math.min(108, hi);
     viewLo += (lo - viewLo) * 0.05; viewHi += (hi - viewHi) * 0.05;
   }
   const yOf = m => h - (m - viewLo) / (viewHi - viewLo) * h;
@@ -1691,41 +1823,64 @@ function dbgUpdate(det, rms) {
 }
 
 let normBuf = null, fftBuf = null, fftTick = 0, lastHiRel = 0;
+let recentMidis = [], missCount = 0;
+const HOLD_FRAMES = 7; // 一瞬の息ゆれで「–」にチラつかないよう約0.14秒ホールド
+
+function median3(arr) {
+  if (arr.length < 3) return arr[arr.length - 1];
+  const a = arr[arr.length - 3], b = arr[arr.length - 2], c = arr[arr.length - 1];
+  return Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
+}
+
 function pitchTick() {
   if (analyser) {
     analyser.getFloatTimeDomainData(anBuf);
     let e = 0;
     for (let i = 0; i < anBuf.length; i++) e += anBuf[i] * anBuf[i];
     const rmsIn = Math.sqrt(e / anBuf.length);
-    // 検出用に音量を正規化（小さい声でも同じように判定する。録音音声には影響なし）
+    // 検出用に音量を正規化（小さい声・口笛でも同じように判定する。録音音声には影響なし）
     if (!normBuf || normBuf.length !== anBuf.length) normBuf = new Float32Array(anBuf.length);
-    if (rmsIn > 0.0012) {
-      const g = Math.min(30, 0.06 / rmsIn);
+    if (rmsIn > 0.0009) {
+      const g = Math.min(40, 0.06 / rmsIn);
       for (let i = 0; i < anBuf.length; i++) normBuf[i] = anBuf[i] * g;
     } else {
       normBuf.fill(0);
     }
-    updateNoiseFloor(rmsIn);
-    const gated = gateOn() && rmsIn < gateLevel();
-    const det = gated ? null : detectPitch(normBuf, audioCtx.sampleRate);
+    const rawDet = rmsIn > 0.0009 ? detectPitch(normBuf, audioCtx.sampleRate) : null;
+    // 確度が非常に高い口笛・歌声（>=0.82）なら小声でもゲートで消さない
+    const gated = gateOn() && rmsIn < gateLevel() && !(rawDet && rawDet.clarity >= 0.82 && rmsIn >= 0.0014);
+    const det = gated ? null : rawDet;
+    updateNoiseFloor(rmsIn, !!det);
     const now = performance.now();
     const tSec = recording ? (now - recStart) / 1000 : 0;
 
     if (det) {
-      const midi = midiOf(det.f0);
-      if (smoothMidi === null) smoothMidi = midi;
+      missCount = 0;
+      const rawMidi = midiOf(det.f0);
+      recentMidis.push(rawMidi);
+      if (recentMidis.length > 3) recentMidis.shift();
+      const medMidi = median3(recentMidis);
+      if (smoothMidi === null) smoothMidi = medMidi;
       else {
-        const diff = midi - smoothMidi;
-        smoothMidi += (Math.abs(diff) > 6 ? Math.sign(diff) * 6 : diff * 0.35);
+        const diff = medMidi - smoothMidi;
+        if (Math.abs(diff) > 5) {
+          // 大きく音域が変わったときは2フレーム連続で一致したら素早く追従
+          if (recentMidis.length >= 2 && Math.abs(recentMidis[recentMidis.length - 1] - recentMidis[recentMidis.length - 2]) < 2.0) {
+            smoothMidi = medMidi;
+          }
+        } else {
+          smoothMidi += diff * 0.32;
+        }
       }
       lastSungMidi = smoothMidi;
-      const nn = nearestNote(midiFreq(smoothMidi));
+      const smoothHz = midiFreq(smoothMidi);
+      const nn = nearestNote(smoothHz);
       noteEl.textContent = nn.name;
       const color = Math.abs(nn.cents) <= 15 ? "var(--ok)" : Math.abs(nn.cents) <= 40 ? "var(--near)" : "var(--far)";
       noteEl.style.color = color;
       centsEl.textContent = nn.cents === 0 ? "✔ 合ってる！" : (nn.cents > 0 ? `♯${nn.cents} セント 高い` : `♭${Math.abs(nn.cents)} セント 低い`);
       centsEl.style.color = color;
-      hzEl.textContent = det.f0.toFixed(1) + " Hz";
+      hzEl.textContent = `${smoothHz.toFixed(1)} Hz（${jpNoteName(nn.midi)}）`;
       needle.style.left = (50 + Math.max(-50, Math.min(50, nn.cents))) + "%";
       needle.style.opacity = 1;
       verdictEl.textContent = Math.abs(nn.cents) <= 15 ? "🟢 合ってる！" : Math.abs(nn.cents) <= 40 ? "🟡 あと少し" : (nn.cents > 0 ? "🔴 高め → ゆるめて" : "🔴 低め → 引き締めて");
@@ -1736,10 +1891,15 @@ function pitchTick() {
         targetDiffEl.style.color = Math.abs(d) < 0.25 ? "var(--ok)" : Math.abs(d) < 1 ? "var(--near)" : "var(--far)";
       } else targetDiffEl.textContent = "";
       pushSample(now / 1000, smoothMidi);
+    } else if (smoothMidi !== null && ++missCount <= HOLD_FRAMES) {
+      // ほんの一瞬の息切れ・風ノイズ中は直前の表示をキープしてチラつきを防ぐ
+      pushSample(now / 1000, smoothMidi);
     } else {
       smoothMidi = null;
+      recentMidis.length = 0;
+      missCount = 0;
       noteEl.textContent = "–"; noteEl.style.color = "var(--dim)";
-      centsEl.textContent = recording ? "…" : "歌ってみて（録音前でも動きます）";
+      centsEl.textContent = recording ? "…" : "歌ってみて（口笛もOK！）";
       centsEl.style.color = "var(--dim)";
       hzEl.textContent = ""; needle.style.opacity = 0; verdictEl.textContent = ""; targetDiffEl.textContent = "";
       pushSample(now / 1000, null);
@@ -1951,7 +2111,7 @@ window.addEventListener("pagehide", () => savePartial(true));
 // initial diagnostics hint
 if (window.self !== window.top) {
   errEl.style.display = "block";
-  errEl.innerHTML = "埋め込み画面ではマイクが使えません。<br>「↗ 新しいタブで開く」か、ページを開き直してから開始してください。";
+  errEl.innerHTML = "プレビュー枠の中でマイクが反応しないときは、下のボタンで新しいタブに開いてください。<br><br><a href="" + window.location.href + "" target="_blank" rel="noopener" style="display:inline-block;background:#2563eb;color:#fff;border-radius:12px;font-size:14px;font-weight:700;padding:10px 18px;text-decoration:none;">↗ 新しいタブで開く</a>";
 }
 </script>
 </body>
