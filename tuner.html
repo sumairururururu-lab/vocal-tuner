@@ -74,7 +74,7 @@
 </style>
 </head>
 <body>
-  <h1>ボーカル・チューナー</h1>
+  <h1>ボーカル・チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.8.2</span></h1>
   <button class="start-btn" id="startBtn">🎤 マイクをつないで開始</button>
   <div id="err"></div>
 
@@ -488,31 +488,96 @@ function loop() {
   requestAnimationFrame(loop);
 }
 
-$("startBtn").onclick = () => {
-  navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } })
-    .then(stream => {
-      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      const src = audioCtx.createMediaStreamSource(stream);
-      analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 4096;
-      src.connect(analyser);
-      anBuf = new Float32Array(analyser.fftSize);
-      $("startBtn").style.display = "none";
-      $("main").style.display = "flex";
-      renderChips();
-      loop();
-    })
-    .catch(err => {
-      $("err").style.display = "block";
-      if (window.self !== window.top) {
-        $("err").innerHTML = "埋め込み画面ではマイクがブロックされてます。<br>新しいタブで開き直せば動きます。<br><br><button id=\"reopenBtn\" style=\"background:#2563eb;color:#fff;border:none;border-radius:12px;font-size:16px;font-weight:700;padding:12px 20px;cursor:pointer;\">↗ 新しいタブで開く</button>";
-        const rb = $("reopenBtn");
-        if (rb) rb.onclick = () => window.open(window.location.href, "_blank");
-      } else {
-        $("err").innerHTML = "マイクに接続できませんでした。<br>ブラウザのマイク許可を確認してください。<br>（Chrome/Edge/Safari の最新版でお試しください）";
-      }
-      console.error(err);
-    });
+const MIC_TAB_ID = "tuner_" + Math.random().toString(36).slice(2, 8);
+const micChan = (typeof BroadcastChannel !== "undefined") ? new BroadcastChannel("ryuya_vocal_mic") : null;
+let micStream = null, micSource = null, loopRunning = false, micStartedOnce = false, micYielded = false, reconnecting = false;
+
+function releaseTunerMic() {
+  if (!micStream) return;
+  try { micStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  micStream = null;
+  analyser = null;
+  micYielded = true;
+  centsEl.textContent = "⏸ 別画面にマイクをゆずりました（タップで再開）";
+}
+
+async function getTunerStream() {
+  const c = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } };
+  try {
+    return await navigator.mediaDevices.getUserMedia(c);
+  } catch (err1) {
+    if (micChan) {
+      try { micChan.postMessage({ type: "request_mic", from: MIC_TAB_ID }); } catch (e) {}
+      await new Promise(r => setTimeout(r, 220));
+      return await navigator.mediaDevices.getUserMedia(c);
+    }
+    throw err1;
+  }
+}
+
+function attachStream(stream) {
+  micStream = stream;
+  micYielded = false;
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  try { if (micSource) micSource.disconnect(); } catch (e) {}
+  micSource = audioCtx.createMediaStreamSource(stream);
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 4096;
+  micSource.connect(analyser);
+  if (!anBuf) anBuf = new Float32Array(analyser.fftSize);
+}
+
+async function autoResumeTunerMic() {
+  if (!micStartedOnce || !micYielded || reconnecting || document.visibilityState === "hidden") return;
+  reconnecting = true;
+  try {
+    await new Promise(r => setTimeout(r, 160));
+    const s = await getTunerStream();
+    attachStream(s);
+    centsEl.textContent = "歌ってみて（口笛もOK！）";
+  } catch (e) {}
+  reconnecting = false;
+}
+
+if (micChan) {
+  micChan.onmessage = (ev) => {
+    const d = ev && ev.data;
+    if (d && d.type === "request_mic" && d.from !== MIC_TAB_ID) releaseTunerMic();
+  };
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") releaseTunerMic();
+  else autoResumeTunerMic();
+});
+window.addEventListener("focus", () => { autoResumeTunerMic(); });
+document.addEventListener("pointerdown", () => { if (micYielded) autoResumeTunerMic(); });
+
+$("startBtn").onclick = async () => {
+  $("err").style.display = "none";
+  try {
+    const stream = await getTunerStream();
+    micStartedOnce = true;
+    attachStream(stream);
+    $("startBtn").style.display = "none";
+    $("main").style.display = "flex";
+    renderChips();
+    if (!loopRunning) { loopRunning = true; loop(); }
+  } catch (err) {
+    $("err").style.display = "block";
+    const errName = (err && err.name) ? String(err.name) : "";
+    if (window.self !== window.top) {
+      $("err").innerHTML = "埋め込み画面ではマイクがブロックされてます。<br>新しいタブで開き直せば動きます。<br><br><button id=\"reopenBtn\" style=\"background:#2563eb;color:#fff;border:none;border-radius:12px;font-size:16px;font-weight:700;padding:12px 20px;cursor:pointer;\">↗ 新しいタブで開く</button>";
+      const rb = $("reopenBtn");
+      if (rb) rb.onclick = () => window.open(window.location.href, "_blank");
+    } else if (errName === "NotReadableError" || errName === "TrackStartError") {
+      $("err").innerHTML = "⚠️ 別のタブ（レコーダー側など）か他のアプリがマイクを使用中です。<br>もう片方のタブも一度「再読み込み」してからもう一度押してみてください！";
+    } else {
+      $("err").innerHTML = "マイクに接続できませんでした。<br>ブラウザのマイク許可を確認してください。<br>（Chrome/Edge/Safari の最新版でお試しください）";
+    }
+    console.error(err);
+  }
 };
 </script>
 </body>
