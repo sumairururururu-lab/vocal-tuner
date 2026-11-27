@@ -74,7 +74,7 @@
 </style>
 </head>
 <body>
-  <h1>ボーカル・チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.8.2</span></h1>
+  <h1>ボーカル・チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.8.3</span></h1>
   <button class="start-btn" id="startBtn">🎤 マイクをつないで開始</button>
   <div id="err"></div>
 
@@ -491,6 +491,9 @@ function loop() {
 const MIC_TAB_ID = "tuner_" + Math.random().toString(36).slice(2, 8);
 const micChan = (typeof BroadcastChannel !== "undefined") ? new BroadcastChannel("ryuya_vocal_mic") : null;
 let micStream = null, micSource = null, loopRunning = false, micStartedOnce = false, micYielded = false, reconnecting = false;
+let otherRecUntil = 0;   // ボイスレコーダーなど別タブが録音中ならその時刻まで待つ（録音が最優先）
+const REC_MSG = "⏺ ボイスレコーダーで録音中なのでお休み中（録音が終わると自動で再開）";
+function otherRecording() { return Date.now() < otherRecUntil; }
 
 function releaseTunerMic() {
   if (!micStream) return;
@@ -502,6 +505,7 @@ function releaseTunerMic() {
 }
 
 async function getTunerStream() {
+  if (otherRecording()) { const e = new Error("recorder busy"); e.name = "RecorderBusy"; throw e; }
   const c = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } };
   try {
     return await navigator.mediaDevices.getUserMedia(c);
@@ -530,6 +534,7 @@ function attachStream(stream) {
 
 async function autoResumeTunerMic() {
   if (!micStartedOnce || !micYielded || reconnecting || document.visibilityState === "hidden") return;
+  if (otherRecording()) { centsEl.textContent = REC_MSG; return; }
   reconnecting = true;
   try {
     await new Promise(r => setTimeout(r, 160));
@@ -543,7 +548,16 @@ async function autoResumeTunerMic() {
 if (micChan) {
   micChan.onmessage = (ev) => {
     const d = ev && ev.data;
-    if (d && d.type === "request_mic" && d.from !== MIC_TAB_ID) releaseTunerMic();
+    if (!d || d.from === MIC_TAB_ID) return;
+    if (d.type === "request_mic") releaseTunerMic();
+    else if (d.type === "mic_busy") {
+      otherRecUntil = Date.now() + 8000;
+      releaseTunerMic();
+      if (micStartedOnce) { micYielded = true; centsEl.textContent = REC_MSG; }
+    } else if (d.type === "mic_free") {
+      otherRecUntil = 0;
+      autoResumeTunerMic();
+    }
   };
 }
 
@@ -571,8 +585,10 @@ $("startBtn").onclick = async () => {
       $("err").innerHTML = "埋め込み画面ではマイクがブロックされてます。<br>新しいタブで開き直せば動きます。<br><br><button id=\"reopenBtn\" style=\"background:#2563eb;color:#fff;border:none;border-radius:12px;font-size:16px;font-weight:700;padding:12px 20px;cursor:pointer;\">↗ 新しいタブで開く</button>";
       const rb = $("reopenBtn");
       if (rb) rb.onclick = () => window.open(window.location.href, "_blank");
+    } else if (errName === "RecorderBusy") {
+      $("err").innerHTML = "⏺ いまボイスレコーダーで録音中です。<br>録音を止めてから、もう一度押してください（録音を守るためにお休みしています）。";
     } else if (errName === "NotReadableError" || errName === "TrackStartError") {
-      $("err").innerHTML = "⚠️ 別のタブ（レコーダー側など）か他のアプリがマイクを使用中です。<br>もう片方のタブも一度「再読み込み」してからもう一度押してみてください！";
+      $("err").innerHTML = "⚠️ 別のタブ（ボイスレコーダー・レコーダー側など）か他のアプリがマイクを使用中です。<br>もう片方のタブも一度「再読み込み」してからもう一度押してみてください！";
     } else {
       $("err").innerHTML = "マイクに接続できませんでした。<br>ブラウザのマイク許可を確認してください。<br>（Chrome/Edge/Safari の最新版でお試しください）";
     }
