@@ -111,7 +111,7 @@
 </style>
 </head>
 <body>
-  <h1>🎤 ボーカル・レコーダー &amp; チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.8.2（口笛・自動マイク切替）</span></h1>
+  <h1>🎤 ボーカル・レコーダー &amp; チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.8.3（口笛・自動マイク切替）</span></h1>
   <div class="wrap">
     <button class="start-btn" id="startBtn">🎤 マイクをつないで開始</button>
     <div id="err"></div>
@@ -1945,6 +1945,9 @@ function drawTick() {
 const MIC_TAB_ID = "main_" + Math.random().toString(36).slice(2, 8);
 const micChan = (typeof BroadcastChannel !== "undefined") ? new BroadcastChannel("ryuya_vocal_mic") : null;
 let micStartedOnce = false, micYielded = false, reconnectingMic = false;
+let otherRecUntil = 0;   // ボイスレコーダー（別サイト同ドメイン）が録音中ならマイクに触らない
+const REC_MSG = "⏺ ボイスレコーダーで録音中なのでチューナーはお休み中（録音が終わると自動で再開）";
+function otherRecording() { return Date.now() < otherRecUntil; }
 
 function releaseMicForOtherTab() {
   if (recording || !micStream) return;
@@ -1955,6 +1958,7 @@ function releaseMicForOtherTab() {
 }
 
 async function acquireMicWithHandoff() {
+  if (otherRecording()) { const e = new Error("recorder busy"); e.name = "RecorderBusy"; throw e; }
   try {
     return await navigator.mediaDevices.getUserMedia(micConstraints());
   } catch (err1) {
@@ -1975,6 +1979,7 @@ async function acquireMicWithHandoff() {
 
 async function autoResumeMicIfNeeded() {
   if (!micStartedOnce || !micYielded || recording || reconnectingMic) return;
+  if (otherRecording()) { if ($("savedNote")) $("savedNote").textContent = REC_MSG; return; }
   if (document.visibilityState === "hidden") return;
   reconnectingMic = true;
   try {
@@ -1997,8 +2002,18 @@ async function autoResumeMicIfNeeded() {
 if (micChan) {
   micChan.onmessage = (ev) => {
     const d = ev && ev.data;
-    if (d && d.type === "request_mic" && d.from !== MIC_TAB_ID && !recording) {
+    if (!d || d.from === MIC_TAB_ID) return;
+    if (d.type === "request_mic" && !recording) {
       releaseMicForOtherTab();
+    } else if (d.type === "mic_busy") {
+      otherRecUntil = Date.now() + 8000;
+      if (!recording) {
+        releaseMicForOtherTab();
+        if (micStartedOnce) { micYielded = true; if ($("savedNote")) $("savedNote").textContent = REC_MSG; }
+      }
+    } else if (d.type === "mic_free") {
+      otherRecUntil = 0;
+      autoResumeMicIfNeeded();
     }
   };
 }
@@ -2006,8 +2021,11 @@ if (micChan) {
 async function diagnose(err) {
   const msgs = [];
   const errName = (err && err.name) ? String(err.name) : "";
+  if (errName === "RecorderBusy") {
+    msgs.push("⏺ いまボイスレコーダーで録音中です。<br>録音を止めてから、もう一度押してください（録音を守るためにお休みしています）。");
+  }
   if (errName === "NotReadableError" || errName === "TrackStartError") {
-    msgs.push("⚠️ スマホのマイクが「別のタブ（tuner.htmlなど）」か「ほかのアプリ」で使用中です。<br>もう片方のタブも一度「再読み込み」するか閉じてから、もう一度押してみてください！");
+    msgs.push("⚠️ スマホのマイクが「別のタブ（tuner.html・ボイスレコーダーなど）」か「ほかのアプリ」で使用中です。<br>もう片方のタブも一度「再読み込み」するか閉じてから、もう一度押してみてください！");
   }
   if (!window.isSecureContext) msgs.push("⚠️ https じゃないページです（github.io なら OK）");
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) msgs.push("⚠️ このブラウザはマイクAPIに未対応（Chrome/Safari最新版を推奨）");
