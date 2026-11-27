@@ -111,7 +111,7 @@
 </style>
 </head>
 <body>
-  <h1>🎤 ボーカル・レコーダー &amp; チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.8.1（口笛・高音安定版）</span></h1>
+  <h1>🎤 ボーカル・レコーダー &amp; チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.8.2（口笛・自動マイク切替）</span></h1>
   <div class="wrap">
     <button class="start-btn" id="startBtn">🎤 マイクをつないで開始</button>
     <div id="err"></div>
@@ -1941,8 +1941,74 @@ function drawTick() {
 }
 
 // ================= diagnostics & start =================
-async function diagnose() {
+// 同じサイトの別タブ（tuner.html ⇔ index.html）間でマイクを自動バトンタッチする仕組み
+const MIC_TAB_ID = "main_" + Math.random().toString(36).slice(2, 8);
+const micChan = (typeof BroadcastChannel !== "undefined") ? new BroadcastChannel("ryuya_vocal_mic") : null;
+let micStartedOnce = false, micYielded = false, reconnectingMic = false;
+
+function releaseMicForOtherTab() {
+  if (recording || !micStream) return;
+  try { micStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  micStream = null;
+  micYielded = true;
+  if ($("savedNote")) $("savedNote").textContent = "⏸ もう片方の画面にマイクをゆずりました（この画面に戻ると自動で再開します）";
+}
+
+async function acquireMicWithHandoff() {
+  try {
+    return await navigator.mediaDevices.getUserMedia(micConstraints());
+  } catch (err1) {
+    // 前のマイクIDが無効な場合は自動に戻す
+    if (micDeviceId) {
+      micDeviceId = ""; prefsSave();
+      try { return await navigator.mediaDevices.getUserMedia(micConstraints()); } catch (e2) {}
+    }
+    // Android等で別タブ（tuner.htmlなど）がマイクを掴んでいる場合、バトンタッチを要求して再試行！
+    if (micChan) {
+      try { micChan.postMessage({ type: "request_mic", from: MIC_TAB_ID }); } catch (e) {}
+      await new Promise(r => setTimeout(r, 220));
+      return await navigator.mediaDevices.getUserMedia(micConstraints());
+    }
+    throw err1;
+  }
+}
+
+async function autoResumeMicIfNeeded() {
+  if (!micStartedOnce || !micYielded || recording || reconnectingMic) return;
+  if (document.visibilityState === "hidden") return;
+  reconnectingMic = true;
+  try {
+    await new Promise(r => setTimeout(r, 160));
+    const s = await acquireMicWithHandoff();
+    micStream = s;
+    micYielded = false;
+    if (audioCtx && audioCtx.state === "suspended") await audioCtx.resume();
+    try { if (micSource) micSource.disconnect(); } catch (e) {}
+    micSource = audioCtx.createMediaStreamSource(micStream);
+    if (!analyser) { analyser = audioCtx.createAnalyser(); analyser.fftSize = 4096; }
+    micSource.connect(analyser);
+    if (!anBuf) anBuf = new Float32Array(analyser.fftSize);
+    attachMicWatch();
+    if ($("savedNote")) $("savedNote").textContent = "🎤 マイクを自動で再開しました";
+  } catch (e) {}
+  reconnectingMic = false;
+}
+
+if (micChan) {
+  micChan.onmessage = (ev) => {
+    const d = ev && ev.data;
+    if (d && d.type === "request_mic" && d.from !== MIC_TAB_ID && !recording) {
+      releaseMicForOtherTab();
+    }
+  };
+}
+
+async function diagnose(err) {
   const msgs = [];
+  const errName = (err && err.name) ? String(err.name) : "";
+  if (errName === "NotReadableError" || errName === "TrackStartError") {
+    msgs.push("⚠️ スマホのマイクが「別のタブ（tuner.htmlなど）」か「ほかのアプリ」で使用中です。<br>もう片方のタブも一度「再読み込み」するか閉じてから、もう一度押してみてください！");
+  }
   if (!window.isSecureContext) msgs.push("⚠️ https じゃないページです（github.io なら OK）");
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) msgs.push("⚠️ このブラウザはマイクAPIに未対応（Chrome/Safari最新版を推奨）");
   else {
@@ -2045,13 +2111,11 @@ function attachMicWatch() {
 }
 
 $("startBtn").onclick = async () => {
+  errEl.style.display = "none";
   try {
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia(micConstraints());
-    } catch (e) {
-      micDeviceId = ""; prefsSave();   // 前のマイクが見つからないときは自動に戻す
-      micStream = await navigator.mediaDevices.getUserMedia(micConstraints());
-    }
+    micStream = await acquireMicWithHandoff();
+    micStartedOnce = true;
+    micYielded = false;
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     micSource = audioCtx.createMediaStreamSource(micStream);
     analyser = audioCtx.createAnalyser();
@@ -2093,19 +2157,24 @@ $("startBtn").onclick = async () => {
       const rb = $("reopenBtn");
       if (rb) rb.onclick = () => window.open(window.location.href, "_blank");
     } else {
-      await diagnose();
+      await diagnose(err);
     }
   }
 };
 
-// 画面ロック・タブ切替・ページ離脱への備え
+// 画面ロック・タブ切替・ページ離脱への備え（録音していない時は別タブへマイクをゆずり、戻ったら自動再開）
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") savePartial(true);
-  else {
+  if (document.visibilityState === "hidden") {
+    savePartial(true);
+    if (!recording && micStream) releaseMicForOtherTab();
+  } else {
     if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
     if (recording && !wakeLock) requestWakeLock();
+    autoResumeMicIfNeeded();
   }
 });
+window.addEventListener("focus", () => { autoResumeMicIfNeeded(); });
+document.addEventListener("pointerdown", () => { if (micYielded) autoResumeMicIfNeeded(); });
 window.addEventListener("pagehide", () => savePartial(true));
 
 // initial diagnostics hint
