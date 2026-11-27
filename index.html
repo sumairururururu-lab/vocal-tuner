@@ -111,7 +111,7 @@
 </style>
 </head>
 <body>
-  <h1>🎤 ボーカル・レコーダー &amp; チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.8（口笛・高音安定版）</span></h1>
+  <h1>🎤 ボーカル・レコーダー &amp; チューナー <span style="font-size:11px;color:#5b6b80;font-weight:400;">v4.8.1（口笛・高音安定版）</span></h1>
   <div class="wrap">
     <button class="start-btn" id="startBtn">🎤 マイクをつないで開始</button>
     <div id="err"></div>
@@ -2111,7 +2111,7 @@ window.addEventListener("pagehide", () => savePartial(true));
 // initial diagnostics hint
 if (window.self !== window.top) {
   errEl.style.display = "block";
-  errEl.innerHTML = "プレビュー枠の中でマイクが反応しないときは、下のボタンで新しいタブに開いてください。<br><br><a href="" + window.location.href + "" target="_blank" rel="noopener" style="display:inline-block;background:#2563eb;color:#fff;border-radius:12px;font-size:14px;font-weight:700;padding:10px 18px;text-decoration:none;">↗ 新しいタブで開く</a>";
+  errEl.innerHTML = "プレビュー枠の中でマイクが反応しないときは、下のボタンで新しいタブに開いてください。<br><br><a href='" + window.location.href + "' target='_blank' rel='noopener' style='display:inline-block;background:#2563eb;color:#fff;border-radius:12px;font-size:14px;font-weight:700;padding:10px 18px;text-decoration:none;'>↗ 新しいタブで開く</a>";
 }
 </script>
 </body>
